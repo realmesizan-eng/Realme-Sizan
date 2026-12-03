@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">AutoReply AI</string>
+    <string name="notification_listener_label">AutoReply AI নোটিফিকেশন অ্যাক্সেস</string>
+    <string name="widget_description">এক ট্যাপে AutoReply AI চালু/বন্ধ ও স্ট্যাটাস দেখুন</string>
+</resources>

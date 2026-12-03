@@ -1,0 +1,6 @@
+{
+  "name": "AutoReply AI",
+  "description": "WhatsApp, WhatsApp Business ও TikTok-এর জন্য Gemini AI ভিত্তিক স্বয়ংক্রিয় বাংলা ও ইংরেজি রিপ্লাই, অর্ডার ও লিড ম্যানেজার।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
