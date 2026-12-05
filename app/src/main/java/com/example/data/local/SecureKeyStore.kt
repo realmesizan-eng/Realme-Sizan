@@ -51,7 +51,7 @@ class SecureKeyStore(context: Context) {
     }
 
     fun addKey(label: String, apiKey: String) {
-        val trimmed = apiKey.trim()
+        val trimmed = apiKey.replace(Regex("\\s+"), "")
         if (trimmed.isBlank()) return
         val current = loadKeys().toMutableList()
         current.add(

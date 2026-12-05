@@ -162,18 +162,27 @@ fun DashboardScreen(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            "Notification Access চালু না করলে মেসেজ পড়া যাবে না।",
-                            modifier = Modifier.weight(1f),
+                            "Notification Access বন্ধ আছে। ('App was denied access' দেখালে App Info > উপরে ডানদিকের ⋮ > Allow restricted settings চালু করুন)",
                             style = MaterialTheme.typography.bodyMedium
                         )
-                        TextButton(onClick = { SystemHelper.openNotificationListenerSettings(context) }) {
-                            Text("চালু করুন")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { SystemHelper.openNotificationListenerSettings(context) },
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text("Access চালু করুন")
+                            }
+                            OutlinedButton(
+                                onClick = { SystemHelper.openAppDetailsSettings(context) },
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text("App Info (⋮)")
+                            }
                         }
                     }
                 }

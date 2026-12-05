@@ -7,9 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
@@ -37,7 +35,7 @@ data class ExtractedOrder(
 
 @Serializable
 data class GeminiReplyResult(
-    val reply: String,
+    val reply: String = "একটু অপেক্ষা করুন, জানিয়ে দিচ্ছি।",
     val intent: String = "GENERAL",
     val order: ExtractedOrder? = null,
     val leadInterest: String = "",
@@ -65,6 +63,26 @@ class GeminiApiClient @Inject constructor(
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        coerceInputValues = true
+    }
+
+    @Volatile
+    private var cachedWorkingModel: String? = null
+
+    private val preferredModels = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash"
+    )
+
+    private sealed class ModelAttempt {
+        data class Success(val result: GeminiReplyResult) : ModelAttempt()
+        data class TryNextModel(val error: String) : ModelAttempt()
+        data class TryNextKey(val error: String, val cooldownReason: String) : ModelAttempt()
+        data class NetworkFailure(val error: String) : ModelAttempt()
     }
 
     suspend fun generateReply(
@@ -77,51 +95,75 @@ class GeminiApiClient @Inject constructor(
             return@withContext GeminiCallOutcome.NoApiKey("কোনো সক্রিয় Gemini API Key নেই। অনুগ্রহ করে সেটিংস থেকে Key যোগ করুন।")
         }
 
-        val requestPayload = buildRequestJson(systemPrompt, userPrompt, media)
+        val jsonPayload = buildRequestJson(systemPrompt, userPrompt, media, enforceJsonMode = true)
+        val plainPayload by lazy { buildRequestJson(systemPrompt, userPrompt, media, enforceJsonMode = false) }
         var lastError = "অজানা ত্রুটি"
         var hadNetworkFailure = false
 
         for (keyEntry in candidates) {
-            var attempt = 0
-            while (attempt < 2) {
-                attempt++
-                try {
-                    val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${keyEntry.apiKey}"
-                    val request = Request.Builder()
-                        .url(url)
-                        .post(requestPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                        .build()
+            val cleanKey = keyEntry.apiKey.replace(Regex("\\s+"), "")
+            if (cleanKey.isBlank()) continue
 
-                    val response = okHttpClient.newCall(request).execute()
-                    val code = response.code
-                    val bodyStr = response.body?.string().orEmpty()
-                    response.close()
+            val triedModels = LinkedHashSet<String>()
+            val initialModels = buildList {
+                cachedWorkingModel?.let { add(it) }
+                addAll(preferredModels)
+            }.distinct()
 
-                    if (code in 200..299) {
+            var moveToNextKey = false
+
+            for (model in initialModels) {
+                triedModels.add(model)
+                when (val outcome = executeModelCall(cleanKey, model, jsonPayload) { plainPayload }) {
+                    is ModelAttempt.Success -> {
+                        cachedWorkingModel = model
                         secureKeyStore.clearKeyError(keyEntry.id)
-                        val parsed = parseGeminiResponse(bodyStr)
-                        return@withContext GeminiCallOutcome.Success(parsed)
+                        return@withContext GeminiCallOutcome.Success(outcome.result)
                     }
-
-                    lastError = "HTTP $code"
-                    if (code == 429 || code == 403 || code == 401 || code == 400) {
-                        val reason = if (code == 429) "লিমিট শেষ (429)" else "অবৈধ বা ব্লকড Key ($code)"
-                        secureKeyStore.markKeyCooldown(keyEntry.id, reason)
-                        break // Move immediately to next API key
+                    is ModelAttempt.TryNextModel -> {
+                        if (cachedWorkingModel == model) cachedWorkingModel = null
+                        lastError = outcome.error
                     }
-
-                    if (code >= 500 && attempt < 2) {
-                        delay(700L * attempt)
-                    } else {
+                    is ModelAttempt.TryNextKey -> {
+                        lastError = outcome.error
+                        secureKeyStore.markKeyCooldown(keyEntry.id, outcome.cooldownReason)
+                        moveToNextKey = true
                         break
                     }
-                } catch (e: IOException) {
-                    hadNetworkFailure = true
-                    lastError = e.localizedMessage ?: "ইন্টারনেট সংযোগ নেই"
-                    if (attempt < 2) delay(600L)
-                } catch (e: Exception) {
-                    lastError = e.localizedMessage ?: "পার্সিং ত্রুটি"
-                    break
+                    is ModelAttempt.NetworkFailure -> {
+                        hadNetworkFailure = true
+                        lastError = outcome.error
+                        moveToNextKey = true
+                        break
+                    }
+                }
+            }
+
+            if (moveToNextKey) continue
+
+            // Dynamic auto-discovery if preferred models returned 404 or had zero free-tier quota
+            val discovered = discoverAvailableModels(cleanKey).filterNot { it in triedModels }.take(5)
+            for (model in discovered) {
+                triedModels.add(model)
+                when (val outcome = executeModelCall(cleanKey, model, jsonPayload) { plainPayload }) {
+                    is ModelAttempt.Success -> {
+                        cachedWorkingModel = model
+                        secureKeyStore.clearKeyError(keyEntry.id)
+                        return@withContext GeminiCallOutcome.Success(outcome.result)
+                    }
+                    is ModelAttempt.TryNextModel -> {
+                        lastError = outcome.error
+                    }
+                    is ModelAttempt.TryNextKey -> {
+                        lastError = outcome.error
+                        secureKeyStore.markKeyCooldown(keyEntry.id, outcome.cooldownReason)
+                        break
+                    }
+                    is ModelAttempt.NetworkFailure -> {
+                        hadNetworkFailure = true
+                        lastError = outcome.error
+                        break
+                    }
                 }
             }
         }
@@ -133,10 +175,163 @@ class GeminiApiClient @Inject constructor(
         }
     }
 
+    private suspend fun executeModelCall(
+        apiKey: String,
+        model: String,
+        primaryPayload: String,
+        fallbackPlainPayload: () -> String
+    ): ModelAttempt {
+        var payload = primaryPayload
+        var triedPlainFallback = false
+        var attempt = 0
+
+        while (attempt < 2) {
+            attempt++
+            try {
+                val safeModel = model.removePrefix("models/")
+                val url = "$BASE_URL/models/$safeModel:generateContent"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("x-goog-api-key", apiKey)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                val response = okHttpClient.newCall(request).execute()
+                val code = response.code
+                val bodyStr = response.body?.string().orEmpty()
+                response.close()
+
+                if (code in 200..299) {
+                    return ModelAttempt.Success(parseGeminiResponse(bodyStr))
+                }
+
+                val apiMsg = extractErrorMessage(bodyStr)
+                val formattedErr = if (apiMsg.isNotBlank()) {
+                    "HTTP $code ($safeModel): $apiMsg"
+                } else {
+                    "HTTP $code ($safeModel)"
+                }
+
+                return when (code) {
+                    404 -> ModelAttempt.TryNextModel(formattedErr)
+                    401, 403 -> ModelAttempt.TryNextKey(formattedErr, "অবৈধ বা ব্লকড Key ($code)")
+                    429 -> {
+                        if (apiMsg.contains("limit: 0", ignoreCase = true)) {
+                            ModelAttempt.TryNextModel(formattedErr)
+                        } else {
+                            ModelAttempt.TryNextKey(formattedErr, "লিমিট শেষ (429)")
+                        }
+                    }
+                    400 -> {
+                        val lower = apiMsg.lowercase()
+                        when {
+                            !triedPlainFallback && (lower.contains("response_mime_type") || lower.contains("json mode")) -> {
+                                triedPlainFallback = true
+                                payload = fallbackPlainPayload()
+                                attempt = 0
+                                continue
+                            }
+                            lower.contains("api key") || lower.contains("api_key") -> {
+                                ModelAttempt.TryNextKey(formattedErr, "অবৈধ API Key (400)")
+                            }
+                            else -> ModelAttempt.TryNextModel(formattedErr)
+                        }
+                    }
+                    in 500..599 -> {
+                        if (attempt < 2) {
+                            delay(700L * attempt)
+                            continue
+                        }
+                        ModelAttempt.TryNextModel(formattedErr)
+                    }
+                    else -> ModelAttempt.TryNextModel(formattedErr)
+                }
+            } catch (e: IOException) {
+                if (attempt < 2) {
+                    delay(600L)
+                    continue
+                }
+                return ModelAttempt.NetworkFailure(e.localizedMessage ?: "ইন্টারনেট সংযোগ নেই")
+            } catch (e: Exception) {
+                return ModelAttempt.TryNextModel(e.localizedMessage ?: "পার্সিং ত্রুটি")
+            }
+        }
+        return ModelAttempt.TryNextModel("অজানা ত্রুটি ($model)")
+    }
+
+    private fun discoverAvailableModels(apiKey: String): List<String> {
+        return runCatching {
+            val request = Request.Builder()
+                .url("$BASE_URL/models?pageSize=100")
+                .header("x-goog-api-key", apiKey)
+                .get()
+                .build()
+
+            val response = okHttpClient.newCall(request).execute()
+            val ok = response.isSuccessful
+            val body = response.body?.string().orEmpty()
+            response.close()
+            if (!ok || body.isBlank()) return emptyList()
+
+            val models = json.parseToJsonElement(body).jsonObject["models"]?.jsonArray ?: return emptyList()
+            val excluded = listOf(
+                "embedding", "imagen", "veo", "tts", "aqa", "audio",
+                "live", "image", "robotics", "computer-use", "deep-research"
+            )
+
+            models.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val rawName = obj["name"]?.jsonPrimitive?.content?.removePrefix("models/") ?: return@mapNotNull null
+                val lower = rawName.lowercase()
+                if (!lower.startsWith("gemini")) return@mapNotNull null
+                if (excluded.any { lower.contains(it) }) return@mapNotNull null
+
+                val methods = obj["supportedGenerationMethods"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.content }
+                    .orEmpty()
+                if ("generateContent" !in methods) return@mapNotNull null
+                rawName
+            }.sortedByDescending { scoreModel(it) }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun scoreModel(model: String): Int {
+        val lower = model.lowercase()
+        val versionMatch = VERSION_REGEX.find(lower)
+        val major = versionMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val minor = versionMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+
+        var score = major * 100 + minor * 10
+        score += when {
+            lower.contains("flash-lite") -> 25
+            lower.contains("flash") -> 20
+            lower.contains("pro") -> 5
+            else -> 0
+        }
+        if (lower.contains("latest")) score += 8
+        if (lower.contains("preview")) score -= 5
+        if (lower.contains("exp")) score -= 15
+        if (DATED_SUFFIX_REGEX.containsMatchIn(lower)) score -= 3
+        return score
+    }
+
+    private fun extractErrorMessage(rawBody: String): String {
+        if (rawBody.isBlank()) return ""
+        return runCatching {
+            json.parseToJsonElement(rawBody).jsonObject["error"]
+                ?.jsonObject?.get("message")
+                ?.jsonPrimitive?.content
+                ?.trim()
+                ?.take(180)
+                .orEmpty()
+        }.getOrDefault("")
+    }
+
     private fun buildRequestJson(
         systemPrompt: String,
         userPrompt: String,
-        media: MediaPayload?
+        media: MediaPayload?,
+        enforceJsonMode: Boolean
     ): String {
         val parts = buildJsonArray {
             add(buildJsonObject { put("text", userPrompt) })
@@ -164,8 +359,10 @@ class GeminiApiClient @Inject constructor(
             })
             put("generationConfig", buildJsonObject {
                 put("temperature", 0.35)
-                put("maxOutputTokens", 420)
-                put("responseMimeType", "application/json")
+                put("maxOutputTokens", 1024)
+                if (enforceJsonMode) {
+                    put("responseMimeType", "application/json")
+                }
             })
         }
         return root.toString()
@@ -174,30 +371,51 @@ class GeminiApiClient @Inject constructor(
     private fun parseGeminiResponse(rawBody: String): GeminiReplyResult {
         val root = json.parseToJsonElement(rawBody).jsonObject
         val totalTokens = root["usageMetadata"]?.jsonObject?.get("totalTokenCount")?.jsonPrimitive?.intOrNull ?: 0
-        val text = root["candidates"]?.jsonArray
+        val parts = root["candidates"]?.jsonArray
             ?.firstOrNull()?.jsonObject
             ?.get("content")?.jsonObject
             ?.get("parts")?.jsonArray
-            ?.firstOrNull()?.jsonObject
-            ?.get("text")?.jsonPrimitive?.content
-            ?.trim()
             .orEmpty()
 
-        val cleanedJson = text
+        val answerText = parts
+            .map { it.jsonObject }
+            .filter { it["thought"]?.jsonPrimitive?.booleanOrNull != true }
+            .mapNotNull { it["text"]?.jsonPrimitive?.content }
+            .joinToString("\n")
+            .trim()
+            .ifBlank {
+                parts.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content?.trim().orEmpty()
+            }
+
+        val cleaned = answerText
             .removePrefix("```json")
             .removePrefix("```")
             .removeSuffix("```")
             .trim()
 
-        return try {
-            val parsed = json.decodeFromString<GeminiReplyResult>(cleanedJson)
-            parsed.copy(tokensUsed = totalTokens)
-        } catch (_: Exception) {
-            GeminiReplyResult(
-                reply = text.ifBlank { "একটু অপেক্ষা করুন, জানিয়ে দিচ্ছি।" },
-                intent = "GENERAL",
-                tokensUsed = totalTokens
-            )
+        val direct = runCatching { json.decodeFromString<GeminiReplyResult>(cleaned) }.getOrNull()
+        if (direct != null) return direct.copy(tokensUsed = totalTokens)
+
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start >= 0 && end > start) {
+            val extracted = runCatching {
+                json.decodeFromString<GeminiReplyResult>(cleaned.substring(start, end + 1))
+            }.getOrNull()
+            if (extracted != null) return extracted.copy(tokensUsed = totalTokens)
         }
+
+        return GeminiReplyResult(
+            reply = cleaned.ifBlank { "একটু অপেক্ষা করুন, জানিয়ে দিচ্ছি।" },
+            intent = "GENERAL",
+            tokensUsed = totalTokens
+        )
+    }
+
+    companion object {
+        private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val VERSION_REGEX = Regex("""gemini-(\d+)(?:\.(\d+))?""")
+        private val DATED_SUFFIX_REGEX = Regex("""-\d{2}-\d{2,4}$|-\d{3}$""")
     }
 }

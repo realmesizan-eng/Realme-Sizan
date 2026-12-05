@@ -196,6 +196,35 @@ fun OnboardingScreen(
                                 Spacer(Modifier.width(8.dp))
                                 Text("Notification Access চালু করুন")
                             }
+                            if (!notifEnabled) {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "যদি 'App was denied access' বা 'Restricted setting' দেখায়:",
+                                            style = MaterialTheme.typography.titleMedium
+                                        )
+                                        Text(
+                                            "১) নিচের 'App Info খুলুন' বাটনে চাপুন\n২) উপরে ডানদিকের ৩ ডট (⋮) মেনুতে চাপুন\n৩) 'Allow restricted settings' চালু করে পিন/ফিঙ্গারপ্রিন্ট দিন\n৪) এরপর আবার Notification Access চালু করুন।",
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        OutlinedButton(
+                                            onClick = { SystemHelper.openAppDetailsSettings(context) },
+                                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                                                .testTag("onboarding_restricted_settings_btn")
+                                        ) {
+                                            Icon(Icons.Default.Security, contentDescription = null)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("App Info খুলুন (Restricted Settings)")
+                                        }
+                                    }
+                                }
+                            }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 OutlinedButton(
                                     onClick = {
